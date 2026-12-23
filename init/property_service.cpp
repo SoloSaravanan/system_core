@@ -44,6 +44,7 @@
 #include <queue>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <android-base/chrono_utils.h>
@@ -125,6 +126,61 @@ struct PropertyAuditData {
 };
 
 static bool weaken_prop_override_security = false;
+
+// Values spoofed for bootloader/build integrity properties. These are applied when a property is
+// first created instead of overwriting an already-published value, so the property serial stays
+// clean (initial serials have no low-bit write counter residue).
+static constexpr std::pair<const char*, const char*> kSafetyNetProps[] = {
+    {"ro.boot.flash.locked", "1"},
+    {"ro.boot.vbmeta.device_state", "locked"},
+    {"ro.boot.vbmeta.hash_alg", "sha256"},
+    {"ro.boot.vbmeta.avb_version", "1.0"},
+    {"ro.boot.vbmeta.invalidate_on_error", "yes"},
+    {"ro.boot.verifiedbootstate", "green"},
+    {"ro.boot.veritymode", "enforcing"},
+    {"ro.boot.warranty_bit", "0"},
+    {"ro.warranty_bit", "0"},
+    {"ro.debuggable", "0"},
+    {"ro.force.debuggable", "0"},
+    {"ro.adb.secure", "1"},
+    {"ro.secure", "1"},
+    {"ro.bootimage.build.type", "user"},
+    {"ro.build.type", "user"},
+    {"ro.build.keys", "release-keys"},
+    {"ro.build.tags", "release-keys"},
+    {"ro.system.build.tags", "release-keys"},
+    {"ro.product.build.type", "user"},
+    {"ro.odm.build.type", "user"},
+    {"ro.system.build.type", "user"},
+    {"ro.system_ext.build.type", "user"},
+    {"ro.vendor.build.type", "user"},
+    {"ro.vendor_dlkm.build.type", "user"},
+    {"ro.vendor.boot.warranty_bit", "0"},
+    {"ro.vendor.warranty_bit", "0"},
+    {"vendor.boot.vbmeta.device_state", "locked"},
+    {"vendor.boot.verifiedbootstate", "green"},
+    {"oplusboot.verifiedbootstate", "green"},
+    {"ro.crypto.state", "encrypted"},
+    {"ro.is_ever_orange", "0"},
+    {"ro.secureboot.devicelock", "1"},
+    {"ro.secureboot.lockstate", "locked"},
+};
+
+static bool SafetyNetSpoofEnabled() {
+    return !IsRecoveryMode();
+}
+
+static const char* GetSafetyNetSpoofValue(const std::string& name) {
+    if (!SafetyNetSpoofEnabled()) {
+        return nullptr;
+    }
+    for (const auto& [prop_name, prop_value] : kSafetyNetProps) {
+        if (name == prop_name) {
+            return prop_value;
+        }
+    }
+    return nullptr;
+}
 
 static int PropertyAuditCallback(void* data, security_class_t /*cls*/, char* buf, size_t len) {
     auto* d = reinterpret_cast<PropertyAuditData*>(data);
@@ -791,9 +847,13 @@ static void handle_property_set_fd(int fd) {
 uint32_t InitPropertySet(const std::string& name, const std::string& value) {
     ucred cr = {.pid = 1, .uid = 0, .gid = 0};
     std::string error;
-    auto result = HandlePropertySetNoSocket(name, value, kInitContext, cr, &error);
+    std::string effective_value = value;
+    if (const char* spoofed = GetSafetyNetSpoofValue(name); spoofed != nullptr) {
+        effective_value = spoofed;
+    }
+    auto result = HandlePropertySetNoSocket(name, effective_value, kInitContext, cr, &error);
     if (result != PROP_SUCCESS) {
-        LOG(ERROR) << "Init cannot set '" << name << "' to '" << value << "': " << error;
+        LOG(ERROR) << "Init cannot set '" << name << "' to '" << effective_value << "': " << error;
     }
 
     return result;
@@ -1286,58 +1346,6 @@ static std::string GetVbmetaSize() {
     return std::to_string(size);
 }
 
-static void SetSafetyNetProps() {
-    std::string error;
-    uint32_t res;
-
-    const std::pair<const char*, const char*> props[] = {
-        {"ro.boot.flash.locked", "1"},
-        {"ro.boot.vbmeta.device_state", "locked"},
-        {"ro.boot.vbmeta.hash_alg", "sha256"},
-        {"ro.boot.vbmeta.avb_version", "1.0"},
-        {"ro.boot.vbmeta.invalidate_on_error", "yes"},
-        {"ro.boot.verifiedbootstate", "green"},
-        {"ro.boot.veritymode", "enforcing"},
-        {"ro.boot.warranty_bit", "0"},
-        {"ro.warranty_bit", "0"},
-        {"ro.debuggable", "0"},
-        {"ro.force.debuggable", "0"},
-        {"ro.adb.secure", "1"},
-        {"ro.secure", "1"},
-        {"ro.bootimage.build.type", "user"},
-        {"ro.build.type", "user"},
-        {"ro.build.keys", "release-keys"},
-        {"ro.build.tags", "release-keys"},
-        {"ro.system.build.tags", "release-keys"},
-        {"ro.product.build.type", "user"},
-        {"ro.odm.build.type", "user"},
-        {"ro.system.build.type", "user"},
-        {"ro.system_ext.build.type", "user"},
-        {"ro.vendor.build.type", "user"},
-        {"ro.vendor_dlkm.build.type", "user"},
-        {"ro.vendor.boot.warranty_bit", "0"},
-        {"ro.vendor.warranty_bit", "0"},
-        {"vendor.boot.vbmeta.device_state", "locked"},
-        {"vendor.boot.verifiedbootstate", "green"},
-        {"oplusboot.verifiedbootstate", "green"},
-        {"ro.crypto.state", "encrypted"},
-        {"ro.boot.flash.locked", "1"},
-        {"ro.is_ever_orange", "0"},
-        {"ro.secureboot.devicelock", "1"},
-        {"ro.secureboot.lockstate", "locked"}
-    };
-
-    for (const auto& [name, value] : props) {
-        res = PropertySetNoSocket(name, value, &error);
-        if (res == PROP_SUCCESS) {
-            LOG(INFO) << "Property '" << name << "' set successfully to '" << value << "'";
-        } else {
-            LOG(ERROR) << "Failed to set property '" << name
-                       << "' to '" << value << "': err=" << res << " (" << error << ")";
-        }
-    }
-}
-
 static std::string GenerateFallbackDigest() {
     std::string seed = android::base::GetProperty("ro.build.id", "unknown") + "-" +
                        android::base::GetProperty("ro.build.version.incremental", "unknown") + "-vbmeta";
@@ -1470,6 +1478,20 @@ void PropertyLoadBootDefaults() {
         }
     }
 
+    if (SafetyNetSpoofEnabled()) {
+        for (const auto& [name, value] : kSafetyNetProps) {
+            // ro.boot.* properties were already created from DT/bootconfig/cmdline by
+            // InitPropertySet() with their spoofed values. Drop stale copies from the property
+            // files so they are not overwritten a second time; otherwise seed them in the map so
+            // they are created once with the spoofed value.
+            if (StartsWith(name, "ro.boot.") && __system_property_find(name) != nullptr) {
+                properties.erase(name);
+            } else {
+                properties[name] = value;
+            }
+        }
+    }
+
     initialize_microdroid_properties(&properties);
     for (const auto& [name, value] : properties) {
         std::string error;
@@ -1489,16 +1511,6 @@ void PropertyLoadBootDefaults() {
     property_derive_build_fingerprint();
     property_initialize_ro_cpu_abilist();
     property_initialize_ro_vendor_api_level();
-
-    // Report a valid verified boot chain to make Google SafetyNet integrity
-    // checks pass. This needs to be done before parsing the kernel cmdline as
-    // these properties are read-only and will be set to invalid values with
-    // androidboot cmdline arguments.
-    if (SPOOF_SAFETYNET) {
-      if (!IsRecoveryMode()) {
-        SetSafetyNetProps();
-      }
-    }
 
     LoadVbMetaOverrides();
 
